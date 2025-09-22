@@ -1,0 +1,12 @@
+{
+  "secret": "change_me",
+  "instrument": "XAUUSD",
+  "timeframe": "H1",
+  "signal": "BUY",
+  "entry": 2400.0,
+  "sl": 2390.0,
+  "tp": 2420.0,
+  "risk_pct": 1.5,
+  "confidence": 75,
+  "reason": "test"
+}
