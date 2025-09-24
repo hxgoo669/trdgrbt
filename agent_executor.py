@@ -1,177 +1,119 @@
-# agent_executor.py
-from flask import Flask, request, jsonify
-import os, json, time, threading, hmac, hashlib, logging, sys
-import requests
-import openai
+import os
+import json
+import logging
+from typing import Dict, Any
 
-# Optional: ccxt for crypto, requests for OANDA REST
-try:
-    import ccxt
-except Exception:
-    ccxt = None
+from fastapi import FastAPI, Request, HTTPException
+from pydantic import BaseModel
+from openai import OpenAI
+import asyncio
+import httpx
 
-from datetime import datetime, timezone
-from dotenv import load_dotenv
-load_dotenv()
+# Telegram (facultatif si tu l'utilises)
+TELEGRAM_BOT_TOKEN = os.getenv("8457739772:AAFOOHq4PHygJ9M3gXvo2dyui-6MmhwLq9U", "")
+TELEGRAM_CHAT_ID   = os.getenv("1152050920", "")
 
-# ---- CONFIG (env vars) ----
-OPENAI_API_KEY     = os.getenv("OPENAI_API_KEY", "")
-WEBHOOK_JSON_SECRET= os.getenv("WEBHOOK_JSON_SECRET", "change_me")
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "")
-EXEC_MODE          = os.getenv("EXEC_MODE", "DRY")  # "OANDA" or "CCXT" or "DRY"
-OANDA_ACCOUNT_ID   = os.getenv("OANDA_ACCOUNT_ID", "")
-OANDA_TOKEN        = os.getenv("OANDA_TOKEN", "")
-CCXT_EXCHANGE      = os.getenv("CCXT_EXCHANGE", "")   # e.g. "binance"
-CCXT_API_KEY       = os.getenv("CCXT_API_KEY", "")
-CCXT_API_SECRET    = os.getenv("CCXT_API_SECRET", "")
+# Sécurité (facultatif)
+WEBHOOK_JSON_SECRET = os.getenv("hxgoo_scrt_669", "")
 
-# safety limits:
-MAX_RISK_PCT_GLOBAL = float(os.getenv("MAX_RISK_PCT_GLOBAL", "2.0"))  # cap risk per trade %
-ALLOW_REAL_TRADES   = os.getenv("ALLOW_REAL_TRADES", "false").lower() == "true"
+# Modèle IA (adapte si tu veux)
+MODEL_NAME = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-if not OPENAI_API_KEY:
-    print("ERROR: OPENAI_API_KEY not set", file=sys.stderr)
+# Client OpenAI v1
+client = OpenAI(api_key=os.environ.get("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"))
 
-openai.api_key = OPENAI_API_KEY
-
-app = Flask(__name__)
+app = FastAPI()
+logger = logging.getLogger("agent")
 logging.basicConfig(level=logging.INFO)
 
-def send_telegram(text):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        logging.info("Telegram not configured.")
+
+class SignalPayload(BaseModel):
+    # Le JSON que tu envoies depuis TradingView (msg)
+    symbol: str | None = None
+    tf: str | None = None
+    event: str | None = None
+    context: Dict[str, Any] | None = None
+    # Permet aussi de passer un ping simple {"ping":"test"}
+    ping: str | None = None
+
+
+async def send_telegram(text: str):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        logger.info("Telegram not configured; skipping send.")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}
+    async with httpx.AsyncClient(timeout=10) as sess:
+        r = await sess.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text})
+        if r.status_code >= 300:
+            logger.error(f"Telegram error {r.status_code}: {r.text}")
+
+
+def build_validation_prompt(payload: Dict[str, Any]) -> list[Dict[str, str]]:
+    # Ajuste le prompt selon tes règles métier
+    content = (
+        "Tu es un validateur de signaux. "
+        "Analyse ce JSON et réponds STRICTEMENT 'OK' ou 'REJECT' "
+        "selon la cohérence basique des champs.\n\n"
+        f"JSON:\n{json.dumps(payload, ensure_ascii=False)}"
+    )
+    return [
+        {"role": "system", "content": "Tu vérifies la cohérence de signaux de trading."},
+        {"role": "user", "content": content},
+    ]
+
+
+def ask_ai_validate(payload: Dict[str, Any]) -> str:
+    """Appelle l'IA via OpenAI v1 pour valider le signal."""
+    messages = build_validation_prompt(payload)
+    resp = client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=messages,
+        temperature=0
+    )
+    answer = resp.choices[0].message.content.strip()
+    logger.info(f"AI validation answer: {answer}")
+    return answer
+
+
+@app.post("/signal")
+async def signal_endpoint(req: Request):
+    # 1) Lecture JSON brute (TradingView envoie du texte)
     try:
-        requests.post(url, json=payload, timeout=6)
+        raw = await req.body()
+        body_text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        data: Dict[str, Any] = json.loads(body_text)
     except Exception as e:
-        logging.exception("Telegram send failed")
+        logger.exception("Invalid JSON")
+        raise HTTPException(status_code=400, detail="Invalid JSON")
 
-def ask_ai_validate(signal_payload):
-    prompt = f"""
-You are HugoTradingAssistant (rules: max risk per trade {MAX_RISK_PCT_GLOBAL}%).
-Input JSON (tradingview): {json.dumps(signal_payload)}
-Task: Validate and convert to final execution order. Output JSON EXACTLY with:
-{{
-  "instrument": "...",
-  "timeframe": "...",
-  "signal": "BUY|SELL|WAIT",
-  "entry": null or number,
-  "sl": null or number,
-  "tp": null or number,
-  "risk_pct": number,
-  "confidence": number (0-100),
-  "reason": "short explanation"
-}}
-Rules: if insufficient data -> signal=WAIT. Ensure risk_pct <= {MAX_RISK_PCT_GLOBAL}.
-"""
+    # 2) Secret (si activé)
+    if WEBHOOK_JSON_SECRET:
+        header_secret = req.headers.get("x-webhook-secret", "")
+        if header_secret != WEBHOOK_JSON_SECRET:
+            logger.error("Invalid webhook secret")
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    # 3) Ping simple
+    if data.get("ping"):
+        await send_telegram("✅ Ping reçu par /signal")
+        return {"ok": True, "echo": data.get("ping")}
+
+    # 4) Validation IA
     try:
-        resp = openai.ChatCompletion.create(
-            model="gpt-5-thinking-mini",
-            messages=[{"role":"system","content":"You are a strict trading assistant."},
-                      {"role":"user","content":prompt}],
-            temperature=0.0,
-            max_tokens=400
-        )
-        txt = resp["choices"][0]["message"]["content"]
-        start = txt.find('{')
-        end = txt.rfind('}')
-        if start==-1 or end==-1:
-            raise ValueError("No JSON found in AI response")
-        jtxt = txt[start:end+1]
-        out = json.loads(jtxt)
-        return out
+        verdict = ask_ai_validate(data)
     except Exception as e:
-        logging.exception("AI validation failed")
-        return {"instrument": signal_payload.get("instrument","XAUUSD"),
-                "timeframe": signal_payload.get("timeframe","H1"),
-                "signal": "WAIT", "entry": None, "sl": None, "tp": None,
-                "risk_pct":0.0, "confidence": 0, "reason": "AI error"}
+        logger.exception("AI validation failed")
+        raise HTTPException(status_code=500, detail="AI validation failed")
 
-def execute_oanda(order):
-    if not OANDA_TOKEN or not OANDA_ACCOUNT_ID:
-        raise RuntimeError("OANDA credentials missing")
-    base = "https://api-fxpractice.oanda.com/v3/accounts"
-    side = "buy" if order["signal"]=="BUY" else "sell"
-    units = int(os.getenv("OANDA_DEFAULT_UNITS", "1"))
-    data = {
-        "order": {
-            "instrument": order["instrument"].replace("/", "_"),
-            "units": str(units if side=="buy" else -units),
-            "type": "MARKET",
-            "timeInForce": "FOK",
-            "positionFill": "DEFAULT",
-        }
-    }
-    tradesurl = f"{base}/{OANDA_ACCOUNT_ID}/orders"
-    headers = {"Authorization": f"Bearer {OANDA_TOKEN}", "Content-Type":"application/json"}
-    r = requests.post(tradesurl, headers=headers, json=data, timeout=10)
-    if r.status_code not in (200,201):
-        logging.error("OANDA order failed: %s %s", r.status_code, r.text)
-        return False, r.text
-    return True, r.json()
-
-def execute_ccxt(order):
-    if not CCXT_EXCHANGE:
-        raise RuntimeError("CCXT exchange not configured")
-    if ccxt is None:
-        raise RuntimeError("ccxt library not available")
-    ex = getattr(ccxt, CCXT_EXCHANGE)({
-        "apiKey": CCXT_API_KEY,
-        "secret": CCXT_API_SECRET,
-        "enableRateLimit": True
-    })
-    symbol = order["instrument"]
-    side = "buy" if order["signal"]=="BUY" else "sell"
-    amount = float(os.getenv("CCXT_DEFAULT_AMOUNT", "0.001"))
-    try:
-        res = ex.create_market_order(symbol, side, amount)
-        return True, res
-    except Exception as e:
-        logging.exception("CCXT order failed")
-        return False, str(e)
-
-@app.route("/signal", methods=["POST"])
-def receive_signal():
-    data = request.get_json(force=True)
-    secret = data.get("secret","")
-    if WEBHOOK_JSON_SECRET and secret != WEBHOOK_JSON_SECRET:
-        return jsonify({"ok":False, "error":"invalid secret"}), 403
-    ts = datetime.now(timezone.utc).isoformat()
-    logging.info("Received signal: %s", json.dumps({"ts":ts,"payload":data}))
-
-    ai_out = ask_ai_validate(data)
-
-    if ai_out.get("signal") == "WAIT" or ai_out.get("confidence",0) < 35:
-        send_telegram(f"⏸️ <b>WAIT</b> from AI for {ai_out.get('instrument')}\nReason: {ai_out.get('reason')}")
-        return jsonify({"ok": True, "result":"wait", "ai": ai_out})
-
-    exec_result = {"executed": False, "note": "not executed"}
-    if not ALLOW_REAL_TRADES:
-        exec_result = {"executed": False, "note": "ALLOW_REAL_TRADES=false (safe mode)"}
+    # 5) Notification
+    if verdict.upper().startswith("OK"):
+        await send_telegram(f"✅ Signal OK\n{json.dumps(data)[:2000]}")
+        return {"ok": True, "validated": True}
     else:
-        try:
-            if EXEC_MODE.upper() == "OANDA":
-                ok, res = execute_oanda(ai_out)
-            else:
-                ok, res = execute_ccxt(ai_out)
-            exec_result = {"executed": ok, "result": res}
-        except Exception as e:
-            exec_result = {"executed": False, "error": str(e)}
+        await send_telegram(f"❌ Signal rejeté\n{json.dumps(data)[:2000]}")
+        return {"ok": True, "validated": False}
 
-    tg_msg = (f"🔥 <b>Signal</b> {ai_out.get('instrument')} {ai_out.get('timeframe')}\n"
-              f"Action: <b>{ai_out.get('signal')}</b> Entry:{ai_out.get('entry')} SL:{ai_out.get('sl')} TP:{ai_out.get('tp')}\n"
-              f"Risk:{ai_out.get('risk_pct')}% | Conf:{ai_out.get('confidence')}%\n"
-              f"Reason: {ai_out.get('reason')}\nExec: {exec_result.get('executed')} — {exec_result.get('note','')}")
-    threading.Thread(target=send_telegram, args=(tg_msg,)).start()
 
-    with open("signals_executed_log.jsonl","a") as f:
-        f.write(json.dumps({"ts":ts,"ai":ai_out,"exec":exec_result})+"\n")
-
-    return jsonify({"ok": True, "ai": ai_out, "exec": exec_result})
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT","5000"))
-    app.run(host="0.0.0.0", port=port, debug=False)
+@app.get("/")
+async def health():
+    return {"status": "ok"}
